@@ -1,0 +1,550 @@
+import numpy as np
+import cv2
+from skimage import io, color
+from sklearn.cluster import KMeans
+from sklearn.metrics import precision_score, recall_score, f1_score, confusion_matrix
+import matplotlib.pyplot as plt
+from scipy import ndimage
+import random
+from skimage.transform import resize
+from skimage.filters import threshold_otsu
+import os
+from google.colab import drive
+
+class ModifiedACOEdgeDetection:
+    def __init__(self, image_path, n_ants=50, n_iterations=10, alpha=1.0,
+                 beta=2.0, rho=0.95, phi=0.05, L=20, int_pheromone=0.1):
+        """
+        Modified Ant Colony Optimization for Edge Detection
+
+        Parameters:
+        - image_path: path to input image
+        - n_ants: number of ants (default: 50)
+        - n_iterations: number of iterations (default: 10)
+        - alpha: pheromone importance (default: 1.0)
+        - beta: heuristic importance (default: 2.0)
+        - rho: evaporation rate (default: 0.95)
+        - phi: pheromone decay coefficient (default: 0.05)
+        - L: ant movement steps (default: 20)
+        - int_pheromone: initial pheromone level (default: 0.1)
+        """
+        self.image = self.load_image(image_path)
+        self.height, self.width = self.image.shape
+        self.n_ants = n_ants
+        self.n_iterations = n_iterations
+        self.alpha = alpha
+        self.beta = beta
+        self.rho = rho
+        self.phi = phi
+        self.L = L
+
+        # Initialize pheromone matrix
+        self.pheromone = np.ones((self.height, self.width)) * int_pheromone
+
+        # Calculate heuristic information (using variation)
+        self.heuristic = self.calculate_heuristic()
+
+    def load_image(self, image_path):
+        """Load and convert image to grayscale"""
+        if not os.path.exists(image_path):
+            raise FileNotFoundError(f"Image file not found: {image_path}")
+        img = io.imread(image_path)
+        if len(img.shape) == 3:
+            img = color.rgb2gray(img)
+        # Resize image to 256x256 float [0,1]
+        img = resize(img, (256, 256), anti_aliasing=True)
+        return img
+
+    def check_and_visualize_ground_truth(self, gt_path):
+        """ตรวจสอบและแสดง Ground Truth แบบละเอียด"""
+        print(f"🔍 ตรวจสอบ Ground Truth: {gt_path}")
+
+        if not os.path.exists(gt_path):
+            raise FileNotFoundError(f"Ground truth file not found: {gt_path}")
+
+        # โหลดภาพต้นฉบับ
+        gt_original = io.imread(gt_path)
+        print(f"📊 ข้อมูลต้นฉบับ:")
+        print(f"   - Shape: {gt_original.shape}")
+        print(f"   - Data type: {gt_original.dtype}")
+        print(f"   - Min/Max: {gt_original.min():.3f}/{gt_original.max():.3f}")
+
+        # แปลงเป็น grayscale
+        if len(gt_original.shape) == 3:
+            gt_gray = color.rgb2gray(gt_original)
+        else:
+            gt_gray = gt_original.copy()
+
+        # Resize
+        gt_resized = resize(gt_gray, (256, 256), anti_aliasing=True)
+
+        # ลองหลายวิธี threshold
+        plt.figure(figsize=(20, 12))
+
+        thresholds = [0.1, 0.3, 0.5, 0.7, threshold_otsu(gt_resized)]
+        threshold_names = ['Low (0.1)', 'Medium-Low (0.3)', 'Medium (0.5)', 'High (0.7)', 'Otsu Auto']
+
+        # แสดงภาพต้นฉบับ
+        plt.subplot(3, 5, 1)
+        plt.title("Original GT")
+        plt.imshow(gt_original, cmap='gray')
+        plt.colorbar()
+        plt.axis('off')
+
+        plt.subplot(3, 5, 2)
+        plt.title("Grayscale GT")
+        plt.imshow(gt_gray, cmap='gray')
+        plt.colorbar()
+        plt.axis('off')
+
+        plt.subplot(3, 5, 3)
+        plt.title("Resized GT")
+        plt.imshow(gt_resized, cmap='gray')
+        plt.colorbar()
+        plt.axis('off')
+
+        # แสดงฮิสโตแกรม
+        plt.subplot(3, 5, 4)
+        plt.title("Histogram")
+        plt.hist(gt_resized.flatten(), bins=50, alpha=0.7)
+        plt.axvline(x=0.5, color='red', linestyle='--', label='Default (0.5)')
+        plt.axvline(x=threshold_otsu(gt_resized), color='green', linestyle='--', label='Otsu')
+        plt.legend()
+        plt.grid(True, alpha=0.3)
+
+        # แสดงสถิติ
+        plt.subplot(3, 5, 5)
+        plt.axis('off')
+        stats_text = f"""GT Statistics:
+Mean: {gt_resized.mean():.3f}
+Std: {gt_resized.std():.3f}
+Min: {gt_resized.min():.3f}
+Max: {gt_resized.max():.3f}
+Median: {np.median(gt_resized):.3f}
+Otsu Thresh: {threshold_otsu(gt_resized):.3f}"""
+        plt.text(0.1, 0.5, stats_text, fontsize=10, verticalalignment='center')
+
+        # แสดงผลลัพธ์แต่ละ threshold
+        best_threshold = None
+        best_coverage = 0
+
+        for i, (thresh, name) in enumerate(zip(thresholds, threshold_names)):
+            gt_binary = (gt_resized > thresh).astype(np.uint8)
+            coverage = (gt_binary.sum() / gt_binary.size) * 100
+
+            plt.subplot(3, 5, 6 + i)
+            plt.title(f"{name}\nThresh: {thresh:.3f}\nEdges: {coverage:.1f}%")
+            plt.imshow(gt_binary, cmap='gray')
+            plt.axis('off')
+
+            # เลือก threshold ที่ให้ edge coverage ประมาณ 3-20%
+            if 3 <= coverage <= 20 and coverage > best_coverage:
+                best_threshold = thresh
+                best_coverage = coverage
+
+        # แสดงผลลัพธ์เปรียบเทียบ
+        plt.subplot(3, 5, 11)
+        if best_threshold is not None:
+            best_gt = (gt_resized > best_threshold).astype(np.uint8)
+            plt.title(f"Best Choice\nThresh: {best_threshold:.3f}\nEdges: {best_coverage:.1f}%")
+            plt.imshow(best_gt, cmap='gray')
+            plt.imsave("cameraman_GT.jpg", best_gt, cmap='gray')
+        else:
+            # ถ้าไม่มีที่เหมาะสม ใช้ Otsu
+            otsu_thresh = threshold_otsu(gt_resized)
+            best_gt = (gt_resized > otsu_thresh).astype(np.uint8)
+            best_threshold = otsu_thresh
+            coverage = (best_gt.sum() / best_gt.size) * 100
+            plt.title(f"Otsu Fallback\nThresh: {best_threshold:.3f}\nEdges: {coverage:.1f}%")
+            plt.imshow(best_gt, cmap='gray')
+        plt.axis('off')
+
+        # แสดงการเปรียบเทียบกับภาพต้นฉบับ
+        plt.subplot(3, 5, 12)
+        plt.title("GT Overlay on Original")
+        overlay = np.zeros((256, 256, 3))
+        overlay[:,:,0] = gt_resized  # Background
+        overlay[:,:,1] = best_gt     # Edges in green
+        plt.imshow(overlay)
+        plt.axis('off')
+
+        plt.tight_layout()
+        plt.show()
+
+        print(f"✅ เลือกใช้ threshold: {best_threshold:.3f}")
+        print(f"✅ Edge coverage: {(best_gt.sum() / best_gt.size) * 100:.1f}%")
+
+        return best_gt, best_threshold
+
+    def load_ground_truth(self, gt_path):
+        """Load ground truth edge image with improved thresholding"""
+        print("📁 กำลังโหลด Ground Truth...")
+
+        if not os.path.exists(gt_path):
+            raise FileNotFoundError(f"Ground truth file not found: {gt_path}")
+
+        # ใช้ฟังก์ชันตรวจสอบและเลือก threshold อัตโนมัติ
+        gt_binary, selected_threshold = self.check_and_visualize_ground_truth(gt_path)
+
+        print(f"✅ โหลด Ground Truth สำเร็จ!")
+        print(f"   - ใช้ threshold: {selected_threshold:.3f}")
+        print(f"   - จำนวน edge pixels: {gt_binary.sum():,}")
+        print(f"   - เปอร์เซ็นต์ edges: {(gt_binary.sum() / gt_binary.size) * 100:.2f}%")
+
+        return gt_binary
+
+    def compute_variation(self):
+        """Compute variation map using local intensity differences"""
+        padded = np.pad(self.image, ((2,2),(2,2)), mode='reflect')
+        variation_map = np.zeros_like(self.image)
+        H, W = self.image.shape
+
+        # Define neighbor pairs for variation calculation
+        neighbors = [
+            (-2, -1,  2,  1), (-2,  1,  2, -1),
+            (-1, -2,  1,  2), (-1, -1,  1,  1),
+            (-1,  0,  1,  0), (-1,  1,  1, -1),
+            (-1,  2,  1, -2), (0, -1,  0,  1)
+        ]
+
+        for i in range(H):
+            for j in range(W):
+                val = 0
+                for dx1, dy1, dx2, dy2 in neighbors:
+                    x1, y1 = i + 2 + dx1, j + 2 + dy1
+                    x2, y2 = i + 2 + dx2, j + 2 + dy2
+                    val += abs(padded[x1, y1] - padded[x2, y2])
+                variation_map[i, j] = val
+
+        # Normalize to [0,1] and add small epsilon to avoid zero values
+        max_val = variation_map.max()
+        if max_val > 0:
+            variation_map = variation_map / max_val
+        variation_map += 1e-6  # Add small epsilon
+        return variation_map
+
+    def calculate_heuristic(self):
+        """Calculate heuristic information for edge detection"""
+        return self.compute_variation()
+
+    def get_neighbors(self, x, y):
+        """Get valid neighbors for current position"""
+        neighbors = []
+        for dx in [-1, 0, 1]:
+            for dy in [-1, 0, 1]:
+                if dx == 0 and dy == 0:
+                    continue
+                nx, ny = x + dx, y + dy
+                if 0 <= nx < self.height and 0 <= ny < self.width:
+                    neighbors.append((nx, ny))
+        return neighbors
+
+    def select_next_position(self, current_x, current_y, visited):
+        """Select next position based on pheromone and heuristic information"""
+        neighbors = self.get_neighbors(current_x, current_y)
+
+        if not neighbors:
+            return None
+
+        # Calculate probabilities for each neighbor
+        probabilities = []
+        for nx, ny in neighbors:
+            if (nx, ny) not in visited:
+                pheromone_val = max(self.pheromone[nx, ny], 1e-6)
+                heuristic_val = max(self.heuristic[nx, ny], 1e-6)
+                prob = (pheromone_val ** self.alpha) * (heuristic_val ** self.beta)
+            else:
+                prob = 1e-6  # Very small probability for visited nodes
+            probabilities.append(prob)
+
+        # Normalize probabilities
+        total_prob = sum(probabilities)
+        if total_prob == 0:
+            return random.choice(neighbors)
+
+        probabilities = [p / total_prob for p in probabilities]
+
+        # Roulette wheel selection
+        rand_val = random.random()
+        cumulative_prob = 0
+
+        for i, (nx, ny) in enumerate(neighbors):
+            cumulative_prob += probabilities[i]
+            if rand_val <= cumulative_prob:
+                return (nx, ny)
+
+        return neighbors[-1]
+
+    def ant_walk(self):
+        """Single ant walk"""
+        start_x = random.randint(0, self.height - 1)
+        start_y = random.randint(0, self.width - 1)
+
+        current_x, current_y = start_x, start_y
+        visited = set()
+        path = [(current_x, current_y)]
+
+        for _ in range(self.L):
+            visited.add((current_x, current_y))
+            next_pos = self.select_next_position(current_x, current_y, visited)
+
+            if next_pos is None:
+                break
+
+            current_x, current_y = next_pos
+            path.append((current_x, current_y))
+
+        return path
+
+    def update_pheromone(self, all_paths):
+        """Update pheromone matrix"""
+        # Evaporation
+        self.pheromone *= self.rho
+
+        # Add pheromone based on path quality
+        for path in all_paths:
+            if len(path) > 1:
+                path_quality = sum(self.heuristic[x, y] for x, y in path) / len(path)
+                for x, y in path:
+                    self.pheromone[x, y] += path_quality
+
+    def k_means_threshold(self, edge_map):
+        """Apply K-means clustering for edge thresholding"""
+        # Flatten the edge map
+        data = edge_map.flatten().reshape(-1, 1)
+
+        # Apply K-means clustering
+        kmeans = KMeans(n_clusters=2, random_state=42, n_init=10)
+        labels = kmeans.fit_predict(data)
+        labels = labels.reshape(edge_map.shape)
+
+        # Determine which cluster represents edges
+        cluster_centers = kmeans.cluster_centers_
+        edge_cluster = np.argmax(cluster_centers)
+
+        # Create binary edge map
+        edge_pixels = (labels == edge_cluster)
+        return edge_pixels.astype(np.uint8) * 255
+
+    def calculate_metrics(self, predicted_edges, ground_truth):
+        """Calculate precision, recall, and F1-score"""
+        # Convert to binary
+        pred_binary = (predicted_edges > 127).astype(np.uint8).flatten()
+        gt_binary = ground_truth.flatten()
+
+        # Calculate metrics
+        precision = precision_score(gt_binary, pred_binary, zero_division=0)
+        recall = recall_score(gt_binary, pred_binary, zero_division=0)
+        f1 = f1_score(gt_binary, pred_binary, zero_division=0)
+
+        # Confusion matrix
+        cm = confusion_matrix(gt_binary, pred_binary)
+
+        return {
+            'precision': precision,
+            'recall': recall,
+            'f1_score': f1,
+            'confusion_matrix': cm
+        }
+
+    def detect_edges(self):
+        """Main edge detection function"""
+        print("🚀 เริ่มการตรวจจับขอบด้วย Modified ACO...")
+
+        for iteration in range(self.n_iterations):
+            if iteration % max(1, self.n_iterations // 10) == 0:
+                print(f"   รอบที่ {iteration + 1}/{self.n_iterations}")
+
+            # Generate ant paths
+            all_paths = []
+            for _ in range(self.n_ants):
+                path = self.ant_walk()
+                all_paths.append(path)
+
+            # Update pheromone matrix
+            self.update_pheromone(all_paths)
+
+            # Apply pheromone decay
+            self.pheromone *= (1 - self.phi)
+
+        # Generate final edge map
+        edge_map = self.pheromone * self.heuristic
+        final_edges = self.k_means_threshold(edge_map)
+
+        print("✅ การตรวจจับขอบเสร็จสิ้น!")
+        return final_edges, edge_map
+
+    def evaluate_with_ground_truth(self, ground_truth_path):
+        """Evaluate edge detection with ground truth and return F1-score"""
+        # Load ground truth
+        gt = self.load_ground_truth(ground_truth_path)
+
+        # Detect edges
+        edges, pheromone_map = self.detect_edges()
+
+        # Calculate metrics
+        metrics = self.calculate_metrics(edges, gt)
+
+        return edges, pheromone_map, gt, metrics
+
+    def visualize_results_with_metrics(self, edges, pheromone_map, gt, metrics):
+        """Visualize results with F1-score and other metrics"""
+        plt.figure(figsize=(18, 14))
+
+        # Original image
+        plt.subplot(3, 4, 1)
+        plt.title(" Original Image", fontsize=12, fontweight='bold')
+        plt.imshow(self.image, cmap='gray')
+        plt.axis('off')
+
+        # Ground truth
+        plt.subplot(3, 4, 2)
+        plt.title(" Ground Truth", fontsize=12, fontweight='bold')
+        plt.imshow(gt, cmap='gray')
+        plt.axis('off')
+
+        # Detected edges
+        plt.subplot(3, 4, 3)
+        plt.title(f"Detected Edges\nF1-Score: {metrics['f1_score']:.4f}",
+                 fontsize=12, fontweight='bold')
+        plt.imshow(edges, cmap='gray')
+        plt.axis('off')
+        plt.imsave("detected_edges.jpg", edges, cmap='gray')
+
+        # Edge comparison overlay
+        plt.subplot(3, 4, 4)
+        plt.title(" Edge Comparison", fontsize=12, fontweight='bold')
+        overlay = np.zeros((self.height, self.width, 3))
+        overlay[:,:,0] = gt  # Ground truth in red
+        overlay[:,:,1] = edges/255  # Detected edges in green
+        plt.imshow(overlay)
+        plt.axis('off')
+
+        # Heuristic information
+        plt.subplot(3, 4, 5)
+        plt.title(" Heuristic Information", fontsize=12, fontweight='bold')
+        plt.imshow(self.heuristic, cmap='hot')
+        plt.colorbar()
+        plt.axis('off')
+
+        # Final pheromone
+        plt.subplot(3, 4, 6)
+        plt.title(" Final Pheromone", fontsize=12, fontweight='bold')
+        plt.imshow(self.pheromone, cmap='hot')
+        plt.colorbar()
+        plt.axis('off')
+
+        # Pheromone * Heuristic
+        plt.subplot(3, 4, 7)
+        plt.title(" Pheromone × Heuristic", fontsize=12, fontweight='bold')
+        plt.imshow(pheromone_map, cmap='hot')
+        plt.colorbar()
+        plt.axis('off')
+
+        # Confusion matrix
+        plt.subplot(3, 4, 8)
+        plt.title(" Confusion Matrix", fontsize=12, fontweight='bold')
+        cm = metrics['confusion_matrix']
+        plt.imshow(cm, cmap='Blues')
+        plt.colorbar()
+        for i in range(2):
+            for j in range(2):
+                plt.text(j, i, str(cm[i, j]), ha='center', va='center', fontweight='bold')
+        plt.xlabel('Predicted')
+        plt.ylabel('Actual')
+
+        # Metrics bar chart
+        plt.subplot(3, 4, 9)
+        plt.title(" Performance Metrics", fontsize=12, fontweight='bold')
+        metrics_names = ['Precision', 'Recall', 'F1-Score']
+        metrics_values = [metrics['precision'], metrics['recall'], metrics['f1_score']]
+        colors = ['skyblue', 'lightgreen', 'orange']
+        bars = plt.bar(metrics_names, metrics_values, color=colors)
+        plt.ylim(0, 1)
+        for bar, value in zip(bars, metrics_values):
+            plt.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.01,
+                    f'{value:.3f}', ha='center', va='bottom', fontweight='bold')
+        plt.grid(axis='y', alpha=0.3)
+
+        # Performance summary
+        plt.subplot(3, 4, 10)
+        plt.axis('off')
+        summary_text = f""" Performance Summary:
+
+F1-Score:     {metrics['f1_score']:.4f}
+Precision:    {metrics['precision']:.4f}
+Recall:       {metrics['recall']:.4f}
+
+True Positives:  {metrics['confusion_matrix'][1,1]:,}
+False Positives: {metrics['confusion_matrix'][0,1]:,}
+True Negatives:  {metrics['confusion_matrix'][0,0]:,}
+False Negatives: {metrics['confusion_matrix'][1,0]:,}
+
+Edge Detection Quality:
+{'Excellent' if metrics['f1_score'] > 0.8 else 'Good' if metrics['f1_score'] > 0.6 else 'Fair' if metrics['f1_score'] > 0.4 else 'Poor'}
+"""
+        plt.text(0.05, 0.95, summary_text, fontsize=10, verticalalignment='top',
+                transform=plt.gca().transAxes, bbox=dict(boxstyle="round,pad=0.3",
+                facecolor="lightblue", alpha=0.5))
+
+        plt.tight_layout()
+        plt.show()
+
+        # Print detailed results
+        print("="*60)
+        print("🎯 EDGE DETECTION EVALUATION RESULTS")
+        print("="*60)
+        print(f"🏆 F1-Score:     {metrics['f1_score']:.4f}")
+        print(f"🎯 Precision:    {metrics['precision']:.4f}")
+        print(f"📊 Recall:       {metrics['recall']:.4f}")
+        print("="*60)
+
+# ===========================
+# READY-TO-USE FUNCTION
+# ===========================
+
+def run_edge_detection_with_f1(image_path, ground_truth_path,
+                               int_pheromone=100, n_ants=50, n_iterations=20,
+                               alpha=1.0, beta=1.0, rho=0.85, phi=0.05, L=50):
+
+    # buil detector
+    detector = ModifiedACOEdgeDetection(
+        image_path=image_path,
+        int_pheromone=int_pheromone,
+        n_ants=n_ants,
+        n_iterations=n_iterations,
+        alpha=alpha,
+        beta=beta,
+        rho=rho,
+        phi=phi,
+        L=L
+    )
+
+    edges, pheromone_map, gt, metrics = detector.evaluate_with_ground_truth(ground_truth_path)
+
+    # result
+    detector.visualize_results_with_metrics(edges, pheromone_map, gt, metrics)
+
+    return metrics['f1_score'], metrics
+
+# Mount Google Drive to access files
+drive.mount('/content/drive')
+
+image_path = '/content/drive/MyDrive/Seminar/cameraman.png' #youpicture
+ground_truth_path = '/content/drive/MyDrive/Seminar/cameraman_gt.jpg' #you picture Ground Truth
+
+#  F1-score 
+f1_score_result, all_metrics = run_edge_detection_with_f1(
+    image_path=image_path,
+    ground_truth_path=ground_truth_path,
+    int_pheromone=0.001,
+    n_ants=100,
+    n_iterations=20,
+    alpha=1, 
+    beta=0.1,  
+    rho=0.85,
+    phi=0.05,
+    L=40
+)
+
+print(f"\n🏆 Final F1-Score: {f1_score_result:.4f}")
